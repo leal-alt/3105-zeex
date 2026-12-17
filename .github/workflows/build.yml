@@ -1,4 +1,4 @@
-name: Build ThreeOneOSFive
+name: Build Projeto iOS Hotd0g
 
 on:
   workflow_dispatch:
@@ -14,406 +14,42 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Find source ZIP
+      - name: Install Theos and iOS SDKs
         run: |
           set -e
+          brew list ldid >/dev/null 2>&1 || brew install ldid
+          brew list dpkg >/dev/null 2>&1 || brew install dpkg
+          git clone --recursive --depth 1 https://github.com/theos/theos.git "$HOME/theos"
+          mkdir -p "$HOME/theos/sdks"
+          curl -fsSL https://github.com/theos/sdks/archive/refs/heads/master.tar.gz -o "$RUNNER_TEMP/theos-sdks.tar.gz"
+          tar -xf "$RUNNER_TEMP/theos-sdks.tar.gz" -C "$HOME/theos/sdks" --strip-components=1
+          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
+          echo "$HOME/theos/bin" >> "$GITHUB_PATH"
+          ls "$HOME/theos/sdks" | grep 'iPhoneOS16.5.sdk'
 
-          ZIP="$(find . -maxdepth 1 -type f -name '*.zip' | head -n 1)"
-
-          if [ -z "$ZIP" ]; then
-            echo "ERRO: nenhum ZIP da source foi encontrado."
-            exit 1
-          fi
-
-          echo "Source encontrada: $ZIP"
-          echo "SOURCE_ZIP=$ZIP" >> "$GITHUB_ENV"
-
-      - name: Extract source
+      - name: Extract Hotd0g source
         run: |
           set -e
-
+          test -f ProjetoIOSTHEOS_Hotd0g.zip
           rm -rf source
           mkdir -p source
+          unzip -q ProjetoIOSTHEOS_Hotd0g.zip -d source
+          test -f source/user_base/Makefile
+          test -f source/user_base/exploits/hotd0g/Hotd0gShim.m
+          echo 'Projeto Hotd0g correto encontrado.'
 
-          unzip -q "$SOURCE_ZIP" -d source
-
-          echo "Conteúdo da source:"
-          find source -maxdepth 3 -type f | head -100
-
-      - name: Find Xcode project
+      - name: Build and package IPA
+        working-directory: source/user_base
         run: |
           set -e
-
-          PROJECT="$(find source -name '*.xcodeproj' -type d | head -n 1)"
-          WORKSPACE="$(find source -name '*.xcworkspace' -type d | head -n 1)"
-
-          if [ -n "$WORKSPACE" ]; then
-            echo "Workspace encontrado: $WORKSPACE"
-            echo "WORKSPACE=$WORKSPACE" >> "$GITHUB_ENV"
-
-          elif [ -n "$PROJECT" ]; then
-            echo "Projeto encontrado: $PROJECT"
-            echo "PROJECT=$PROJECT" >> "$GITHUB_ENV"
-
-          else
-            echo "ERRO: nenhum projeto Xcode encontrado."
-            exit 1
-          fi
-
-      - name: Show Xcode information
-        run: |
-          set -e
-
-          echo "=== XCODE ==="
-          xcodebuild -version
-
-          echo "=== PROJETO / WORKSPACE ==="
-
-          if [ -n "${WORKSPACE:-}" ]; then
-            xcodebuild -list -workspace "$WORKSPACE"
-          else
-            xcodebuild -list -project "$PROJECT"
-          fi
-
-      - name: Check SDK
-        run: |
-          set -e
-
-          echo "=== Xcode ==="
-          xcodebuild -version
-
-          echo "=== SDK ==="
-          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
-          echo "$SDK"
-
-          echo "=== fileport.h ==="
-
-          if [ -f "$SDK/usr/include/sys/fileport.h" ]; then
-            echo "OK: sys/fileport.h encontrado no SDK."
-          else
-            echo "AVISO: sys/fileport.h não existe neste SDK."
-          fi
-
-      - name: Create fileport compatibility header
-        run: |
-          set -e
-
-          COMPAT_DIR="$RUNNER_TEMP/fileport-compat"
-          COMPAT_SYS="$COMPAT_DIR/sys"
-
-          rm -rf "$COMPAT_DIR"
-          mkdir -p "$COMPAT_SYS"
-
-          cat > "$COMPAT_SYS/fileport.h" <<'EOF'
-          #ifndef THREEONEOSFIVE_FILEPORT_COMPAT_H
-          #define THREEONEOSFIVE_FILEPORT_COMPAT_H
-
-          #include <mach/mach.h>
-
-          #ifndef _FILEPORT_T
-          #define _FILEPORT_T
-          typedef mach_port_t fileport_t;
-          #endif
-
-          #ifndef FILEPORT_NULL
-          #define FILEPORT_NULL ((fileport_t)0)
-          #endif
-
-          int fileport_makeport(int fildes, fileport_t *port);
-          int fileport_makefd(fileport_t port);
-
-          #endif
-          EOF
-
-          echo "=== Header de compatibilidade ==="
-          cat "$COMPAT_SYS/fileport.h"
-
-          echo "COMPAT_DIR=$COMPAT_DIR" >> "$GITHUB_ENV"
-
-      - name: Verify kexploit source
-        run: |
-          set -e
-
-          KEXPLOIT="$(find source -type f -name 'kexploit_opa334.m' | head -n 1 || true)"
-
-          if [ -z "$KEXPLOIT" ]; then
-            echo "AVISO: kexploit_opa334.m não encontrado."
-          else
-            echo "kexploit encontrado:"
-            echo "$KEXPLOIT"
-
-            echo "=== fileport references ==="
-            grep -n "fileport_" "$KEXPLOIT" || true
-          fi
-
-      - name: Select scheme
-        run: |
-          set -e
-
-          echo "=== Procurando scheme ==="
-
-          SCHEME=""
-
-          if [ -n "${WORKSPACE:-}" ]; then
-            echo "Workspace: $WORKSPACE"
-
-            LIST_JSON="$(xcodebuild -list -json -workspace "$WORKSPACE" 2>/dev/null || true)"
-
-            if [ -n "$LIST_JSON" ]; then
-              SCHEME="$(printf '%s' "$LIST_JSON" | python3 -c '
-          import sys, json
-
-          data = json.load(sys.stdin)
-
-          schemes = []
-
-          if isinstance(data, dict):
-              workspace = data.get("workspace", {})
-              project = data.get("project", {})
-
-              if isinstance(workspace, dict):
-                  schemes = workspace.get("schemes", []) or []
-
-              if not schemes and isinstance(project, dict):
-                  schemes = project.get("schemes", []) or []
-
-          if schemes:
-              print(schemes[0])
-          ' || true)"
-            fi
-
-          else
-            echo "Project: $PROJECT"
-
-            LIST_JSON="$(xcodebuild -list -json -project "$PROJECT" 2>/dev/null || true)"
-
-            if [ -n "$LIST_JSON" ]; then
-              SCHEME="$(printf '%s' "$LIST_JSON" | python3 -c '
-          import sys, json
-
-          data = json.load(sys.stdin)
-
-          schemes = []
-
-          if isinstance(data, dict):
-              project = data.get("project", {})
-              workspace = data.get("workspace", {})
-
-              if isinstance(project, dict):
-                  schemes = project.get("schemes", []) or []
-
-              if not schemes and isinstance(workspace, dict):
-                  schemes = workspace.get("schemes", []) or []
-
-          if schemes:
-              print(schemes[0])
-          ' || true)"
-            fi
-          fi
-
-          if [ -z "${SCHEME:-}" ]; then
-            echo "JSON não encontrou scheme. Procurando arquivos .xcscheme..."
-
-            SCHEME_FILE="$(find source \
-              -type f \
-              -name '*.xcscheme' \
-              | head -n 1 || true)"
-
-            if [ -n "$SCHEME_FILE" ]; then
-              SCHEME="$(basename "$SCHEME_FILE" .xcscheme)"
-            fi
-          fi
-
-          if [ -z "${SCHEME:-}" ]; then
-            echo "Tentando encontrar scheme pela saída normal..."
-
-            if [ -n "${WORKSPACE:-}" ]; then
-              SCHEME="$(
-                xcodebuild -list -workspace "$WORKSPACE" 2>/dev/null \
-                | sed -n '/Schemes:/,$p' \
-                | tail -n +2 \
-                | sed 's/^[[:space:]]*//' \
-                | sed '/^$/d' \
-                | head -n 1
-              )"
-            else
-              SCHEME="$(
-                xcodebuild -list -project "$PROJECT" 2>/dev/null \
-                | sed -n '/Schemes:/,$p' \
-                | tail -n +2 \
-                | sed 's/^[[:space:]]*//' \
-                | sed '/^$/d' \
-                | head -n 1
-              )"
-            fi
-          fi
-
-          if [ -z "${SCHEME:-}" ]; then
-            echo "ERRO: não foi possível encontrar o scheme."
-
-            echo "=== Arquivos .xcscheme encontrados ==="
-            find source -type f -name '*.xcscheme' -print || true
-
-            echo "=== xcodebuild -list ==="
-
-            if [ -n "${WORKSPACE:-}" ]; then
-              xcodebuild -list -workspace "$WORKSPACE" || true
-            else
-              xcodebuild -list -project "$PROJECT" || true
-            fi
-
-            exit 1
-          fi
-
-          echo "Scheme selecionado: $SCHEME"
-          echo "SCHEME=$SCHEME" >> "$GITHUB_ENV"
-
-      - name: Build
-        run: |
-          set -e
-
-          rm -rf build
-
-          echo "=== BUILD ==="
-          echo "Scheme: $SCHEME"
-          echo "Configuration: Release"
-          echo "SDK: iphoneos"
-          echo "Compat header: $COMPAT_DIR"
-
-          COMMON_SETTINGS=(
-            -configuration Release
-            -sdk iphoneos
-            -derivedDataPath build/DerivedData
-            CODE_SIGNING_ALLOWED=NO
-            CODE_SIGNING_REQUIRED=NO
-            CODE_SIGN_IDENTITY=""
-            "OTHER_CFLAGS=-I$COMPAT_DIR"
-            "OTHER_CPLUSPLUSFLAGS=-I$COMPAT_DIR"
-          )
-
-          if [ -n "${WORKSPACE:-}" ]; then
-
-            xcodebuild build \
-              -workspace "$WORKSPACE" \
-              -scheme "$SCHEME" \
-              "${COMMON_SETTINGS[@]}"
-
-          else
-
-            xcodebuild build \
-              -project "$PROJECT" \
-              -scheme "$SCHEME" \
-              "${COMMON_SETTINGS[@]}"
-
-          fi
-
-      - name: Locate application
-        run: |
-          set -e
-
-          echo "=== Procurando .app ==="
-
-          APP="$(
-            find build/DerivedData/Build/Products \
-              -type d \
-              -name '*.app' \
-              | head -n 1
-          )"
-
-          if [ -z "$APP" ]; then
-            echo "ERRO: nenhum .app foi encontrado."
-            exit 1
-          fi
-
-          echo "Aplicativo compilado:"
-          echo "$APP"
-
-          echo "APP=$APP" >> "$GITHUB_ENV"
-
-      - name: Verify bundle
-        run: |
-          set -e
-
-          if [ ! -d "$APP" ]; then
-            echo "ERRO: APP não existe."
-            exit 1
-          fi
-
-          echo "=== APP ==="
-          echo "$APP"
-
-          echo "=== Info.plist ==="
-
-          if [ ! -f "$APP/Info.plist" ]; then
-            echo "ERRO: Info.plist não encontrado."
-            exit 1
-          fi
-
-          /usr/libexec/PlistBuddy -Print "$APP/Info.plist" || true
-
-          echo "=== Bundle Identifier ==="
-
-          BUNDLE_ID="$(/usr/libexec/PlistBuddy \
-            -c "Print :CFBundleIdentifier" \
-            "$APP/Info.plist" 2>/dev/null || true)"
-
-          if [ -z "$BUNDLE_ID" ]; then
-            echo "ERRO: Bundle ID não encontrado."
-            exit 1
-          fi
-
-          echo "Bundle ID: $BUNDLE_ID"
-
-          echo "BUNDLE_ID=$BUNDLE_ID" >> "$GITHUB_ENV"
-
-      - name: Verify payload
-        run: |
-          set -e
-
-          echo "=== Verificando payload dentro do .app ==="
-
-          if [ ! -d "$APP" ]; then
-            echo "ERRO: APP não encontrado."
-            exit 1
-          fi
-
-          echo "Arquivos principais:"
-          find "$APP" -maxdepth 2 -type f | head -100
-
-          echo ""
-          echo "Tamanho do APP:"
-          du -sh "$APP"
-
-      - name: Package IPA
-        run: |
-          set -e
-
-          rm -rf release
-          mkdir -p release/Payload
-
-          echo "=== Preparando IPA ==="
-
-          ditto "$APP" "release/Payload/$(basename "$APP")"
-
-          echo "=== Conteúdo do Payload ==="
-          find release/Payload -maxdepth 2 -type f | head -100
-
-          cd release
-
-          zip -qry ../ThreeOneOSFive.ipa Payload
-
-          cd ..
-
-          echo "=== IPA FINAL ==="
-          ls -lh ThreeOneOSFive.ipa
-
-          echo "=== Verificação do IPA ==="
-          unzip -l ThreeOneOSFive.ipa | head -50
+          make package FINALPACKAGE=1 ARCHS=arm64 TARGET=iphone:clang:16.5:16.0
+          test -f packages/AppleSecurity.ipa
+          cp packages/AppleSecurity.ipa "$GITHUB_WORKSPACE/ProjetoIOSTHEOS-Hotd0g.ipa"
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: ThreeOneOSFive-IPA
-          path: ThreeOneOSFive.ipa
+          name: ProjetoIOSTHEOS-Hotd0g-IPA
+          path: ProjetoIOSTHEOS-Hotd0g.ipa
           if-no-files-found: error
           retention-days: 30
