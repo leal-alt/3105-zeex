@@ -42,7 +42,7 @@ jobs:
         working-directory: source/user_base
         run: |
           set -e
-          make package FINALPACKAGE=1 ARCHS=arm64 TARGET=iphone:clang:16.5:16.0
+          make package FINALPACKAGE=1 ARCHS=arm64 TARGET=iphone:clang:16.5:15.0
           test -f packages/AppleSecurity.ipa
           cp packages/AppleSecurity.ipa "$GITHUB_WORKSPACE/ProjetoIOSTHEOS-Hotd0g.ipa"
 
